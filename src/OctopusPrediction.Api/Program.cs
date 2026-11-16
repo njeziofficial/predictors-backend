@@ -701,6 +701,15 @@ if (app.Environment.IsDevelopment())
 
 app.MapGet("/", () => Results.Redirect("/swagger"));
 
+// Where the app sends a player to tick Render's "I'm human" check while the server sleeps
+// (frontend worker/wake.ts). Once this answers, the server is up: send them back to the app's
+// own page, which tells the app and closes the window, rather than leave them on a 404.
+app.MapGet("/wake", (IConfiguration config) =>
+{
+    var appUrl = (config["Email:AppUrl"] ?? "https://octopus-predictor.njezi.workers.dev").TrimEnd('/');
+    return Results.Redirect($"{appUrl}/server-awake.html");
+});
+
 app.UseCors();
 app.UseRouting();
 app.UseAuthentication();
