@@ -139,6 +139,11 @@ public static class MatchReading
     public static int? ParseScore(string? score) =>
         int.TryParse(score?.Trim(), out var v) ? v : null;
 
+    public static bool HasScore(ScrapedMatchDto m) => ParseScore(m.ScoreHome) is not null && ParseScore(m.ScoreAway) is not null;
+
+    /// <summary>A row saying the match is over without a score to go with it: not a result (see FixtureSync).</summary>
+    public static bool FinishedWithoutScore(ScrapedMatchDto m) => MapStatus(m) == FixtureStatus.Ended && !HasScore(m);
+
     // HasDate is false for a bare "HH:mm", which is assumed to be today.
     public readonly record struct ScrapedKickoff(DateTime Utc, bool HasDate);
 

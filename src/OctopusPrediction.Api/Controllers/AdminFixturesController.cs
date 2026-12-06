@@ -103,6 +103,10 @@ public class AdminFixturesController(AppDbContext db, IScoringService scoring) :
         if (request.FinalScoreHome.HasValue != request.FinalScoreAway.HasValue)
             return BadRequest(new { message = "Final score requires both home and away values." });
 
+        // Ended with no score marks every pick 0 and stops the scraper looking for the result.
+        if (status == FixtureStatus.Ended && request.FinalScoreHome is null)
+            return BadRequest(new { message = "Enter the final score to mark a match ended." });
+
         var fixture = await db.Fixtures.FindAsync(id);
         if (fixture is null) return NotFound(new { message = "Fixture not found." });
 

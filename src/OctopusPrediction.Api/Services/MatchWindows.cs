@@ -22,6 +22,17 @@ public static class MatchWindows
     private static readonly TimeSpan LiveGrace = TimeSpan.FromMinutes(30);
     private static readonly TimeSpan Lookahead = TimeSpan.FromDays(21);
 
+    // A match whose window closed without the scraper seeing it end (the backend asleep at full
+    // time, Render's edge refusing the Worker's pings, every source down) would otherwise never be
+    // looked at again, and its predictions never scored. Instead the backend is woken for
+    // CatchUpLength every CatchUpEvery, for CatchUpLookback after kickoff: each wake is a fresh
+    // start, so the scraper polls every competition at once. Short, spaced windows rather than
+    // staying awake: a fixture no source will ever report as finished can't use up Render's free
+    // hours or make the scraper poll at full speed (its own schedule, ForMatchesAsync, ignores these).
+    public static readonly TimeSpan CatchUpLookback = TimeSpan.FromDays(3);
+    public static readonly TimeSpan CatchUpEvery = TimeSpan.FromHours(2);
+    public static readonly TimeSpan CatchUpLength = TimeSpan.FromMinutes(30);
+
     // Upcoming and current match windows, merged where they overlap, in order: every
     // competition's (to keep the backend awake), or one's (the scraper's schedule for it).
     // Competitions switched off don't count: nobody is predicting them.
@@ -51,6 +62,7 @@ public static class MatchWindows
     public static async Task<IReadOnlyList<TimeWindow>> ForBackendAsync(AppDbContext db, DateTime now, CancellationToken ct = default)
     {
         var windows = new List<TimeWindow>(await ForMatchesAsync(db, now, ct));
+        windows.AddRange(await CatchUpAsync(db, now, ct));
 
         var settings = await db.ScraperSettings.AsNoTracking().FirstOrDefaultAsync(ct);
         if (settings?.ReminderEnabled == true)
@@ -78,6 +90,40 @@ public static class MatchWindows
         }
 
         return Merge(windows);
+    }
+
+    // Catch-up windows (see CatchUpLookback) for matches past their own window but with no result:
+    // one CatchUpLength window at each multiple of CatchUpEvery (UTC), from the current one until
+    // the last such match is CatchUpLookback past kickoff. Fixed slots, so the Worker's cached
+    // copy of the schedule stays right between refreshes.
+    public static async Task<IReadOnlyList<TimeWindow>> CatchUpAsync(AppDbContext db, DateTime now, CancellationToken ct = default)
+    {
+        var disabled = await Competitions.DisabledIdsAsync(db, ct);
+        var preMatchOver = now - AfterKickoff;
+        var liveOver = now - MaxLiveAfterKickoff;
+        var stale = await db.Fixtures.AsNoTracking()
+            .Where(f => !disabled.Contains(f.Week.CompetitionId))
+            .Where(f => f.Kickoff > now - CatchUpLookback)
+            // Past the window ForMatchesAsync gives it: a match not seen to start is given up on
+            // AfterKickoff after kickoff, one still live MaxLiveAfterKickoff after.
+            // Or one marked over with no score (FixtureSync no longer does that, but an older
+            // reading or an edit may have): it has no window of its own at all.
+            .Where(f => (f.Status == FixtureStatus.PreMatch && f.Kickoff <= preMatchOver)
+                || ((f.Status == FixtureStatus.Live || f.Status == FixtureStatus.HalfTime) && f.Kickoff <= liveOver)
+                || (f.Status == FixtureStatus.Ended && (f.FinalScoreHome == null || f.FinalScoreAway == null)))
+            .Select(f => (DateTime?)f.Kickoff)
+            .MaxAsync(ct);
+        if (stale is not { } latest) return [];
+
+        var until = latest + CatchUpLookback;
+        var start = new DateTime(now.Ticks - now.Ticks % CatchUpEvery.Ticks, DateTimeKind.Utc);
+        var windows = new List<TimeWindow>();
+        for (; start < until; start += CatchUpEvery)
+        {
+            var end = start + CatchUpLength;
+            if (end > now) windows.Add(new TimeWindow(start, end));
+        }
+        return windows;
     }
 
     public static bool Contains(IEnumerable<TimeWindow> windows, DateTime at) =>

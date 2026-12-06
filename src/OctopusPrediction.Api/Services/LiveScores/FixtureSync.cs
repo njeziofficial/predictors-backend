@@ -18,6 +18,8 @@ public sealed class FixtureSync(AppDbContext db, IScoringService scoring, ILogge
 
     // Round names already warned about (FixtureSync is made per batch; this lasts the process).
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> UnreadRounds = new();
+    // Fixtures already warned about finishing without a score (one warning, not one a poll).
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> ScorelessWarned = new();
 
     /// <summary>
     /// Saves the matches. Returns the fixtures whose reading wasn't taken as it stands because
@@ -86,6 +88,29 @@ public sealed class FixtureSync(AppDbContext db, IScoringService scoring, ILogge
                 m.Home, m.Away, (DateTime.UtcNow - ko).TotalMinutes, keep);
             newStatus = keep;
             heldBack = true;
+        }
+
+        // "Finished" with no score to read (a source's row missing its score, a page half loaded)
+        // isn't a result. Taken as one, the fixture was Ended with no final score: every pick
+        // marked 0, and, being over, the match was never looked at again. So it's kept open, in
+        // play as it has kicked off, which keeps the scraper polling it (MatchWindows) until a
+        // source gives the score; one already ended keeps the score it has. LiveScraperBackgroundService
+        // also asks the other sources for the score straight away.
+        if (newStatus == FixtureStatus.Ended && !HasScore(m))
+        {
+            if (ScorelessWarned.TryAdd(fixtureId, 0))
+                logger.LogWarning("[LiveScores] {Home} vs {Away} reported finished without a score — keeping it open " +
+                    "until a source gives the score", m.Home, m.Away);
+            if (fixture is not null)
+            {
+                if (fixture.Status == FixtureStatus.PreMatch)
+                {
+                    fixture.Status = FixtureStatus.Live;
+                    fixture.UpdatedAt = DateTime.UtcNow;
+                }
+                return (null, heldBack);
+            }
+            newStatus = FixtureStatus.Live;
         }
 
         // Without a round there's no week to put a new fixture in: leave it until a poll finds

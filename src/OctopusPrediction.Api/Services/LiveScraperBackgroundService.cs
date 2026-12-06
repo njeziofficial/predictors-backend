@@ -449,6 +449,8 @@ internal class LiveScraperBackgroundService(
         {
             var matches = await ScrapeSourceAsync(browser, source, target, ct);
             if (matches.Length == 0) continue;
+            matches = await FillMissingScoresAsync(browser, matches, usable.SkipWhile(s => s != source).Skip(1), target,
+                s => budget.HasRoom(s.Name, DateTime.UtcNow, max), ct);
 
             var queued = await queue.EnqueueAsync(matches, source.Name, target.Name, ct);
             if (queued > 0)
@@ -457,6 +459,49 @@ internal class LiveScraperBackgroundService(
             return;
         }
         record("NoMatches", null, 0, 0, $"No matches from {string.Join(", ", usable.Select(s => s.Name))}.");
+    }
+
+    // A source said some matches are over but gave no score for them (FixtureSync won't take that
+    // as a result). Asks the poll's remaining sources, in order, for just those matches, and puts
+    // each score found on the first source's row. Only sources still usable are asked (canUse),
+    // and only while a score is still missing, so a normal poll loads no extra page.
+    private async Task<ScrapedMatchDto[]> FillMissingScoresAsync(IBrowser browser, ScrapedMatchDto[] matches,
+        IEnumerable<IMatchSource> others, PollTarget target, Func<IMatchSource, bool> canUse, CancellationToken ct)
+    {
+        string Id(ScrapedMatchDto m) => MatchReading.FixtureId(target.Name, m.Home, m.Away);
+        var missing = matches.Where(MatchReading.FinishedWithoutScore)
+            .GroupBy(Id).ToDictionary(g => g.Key, g => g.ToList());
+        if (missing.Count == 0) return matches;
+
+        foreach (var source in others)
+        {
+            if (missing.Count == 0) break;
+            if (!canUse(source)) continue;
+            ScrapedMatchDto[] found;
+            try
+            {
+                found = await ScrapeSourceAsync(browser, source, target, ct);
+            }
+            catch (Exception ex) when (ex is not PuppeteerException && !ct.IsCancellationRequested)
+            {
+                logger.LogWarning(ex, "[LiveScraper] {Source} failed while looking for missing scores", source.Name);
+                continue;
+            }
+            foreach (var m in found)
+            {
+                if (!missing.TryGetValue(Id(m), out var rows)
+                    || MatchReading.MapStatus(m) != FixtureStatus.Ended || !MatchReading.HasScore(m)) continue;
+                foreach (var row in rows) (row.ScoreHome, row.ScoreAway) = (m.ScoreHome, m.ScoreAway);
+                missing.Remove(Id(m));
+                logger.LogInformation("[LiveScraper] Score for {Home} vs {Away} ({ScoreHome}-{ScoreAway}) taken from {Source}: " +
+                    "the first source had it finished without a score", m.Home, m.Away, m.ScoreHome, m.ScoreAway, source.Name);
+            }
+        }
+
+        if (missing.Count > 0)
+            logger.LogWarning("[LiveScraper] No source had a score for {Matches}, reported finished: they stay open until one does",
+                string.Join(", ", missing.Values.Select(rows => $"{rows[0].Home} vs {rows[0].Away}")));
+        return matches;
     }
 
     private async Task<ScraperSettings> LoadSettingsAsync(CancellationToken ct)
@@ -523,6 +568,8 @@ internal class LiveScraperBackgroundService(
             if (matches.Length == 0) continue;
 
             logger.LogDebug("[LiveScraper] Scraped {Count} matches from {Source}", matches.Length, source.Name);
+            matches = await FillMissingScoresAsync(browser, matches, usable.SkipWhile(s => s != source).Skip(1), target,
+                s => !guard.IsCooling(s.Name, DateTime.UtcNow), ct);
             var queued = await queue.EnqueueAsync(matches, source.Name, target.Name, ct);
             if (queued > 0)
                 await queue.WaitUntilAppliedAsync(ApplyWait, ct);
