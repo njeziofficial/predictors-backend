@@ -144,6 +144,13 @@ public static class MatchReading
     /// <summary>A row saying the match is over without a score to go with it: not a result (see FixtureSync).</summary>
     public static bool FinishedWithoutScore(ScrapedMatchDto m) => MapStatus(m) == FixtureStatus.Ended && !HasScore(m);
 
+    /// <summary>
+    /// A row with no score for a match that has kicked off: finished, in play or at half time.
+    /// FixtureSync keeps the score it already has for such a row, so another source must give it.
+    /// </summary>
+    public static bool StartedWithoutScore(ScrapedMatchDto m) =>
+        (MapStatus(m) is FixtureStatus.Ended or FixtureStatus.Live or FixtureStatus.HalfTime) && !HasScore(m);
+
     // HasDate is false for a bare "HH:mm", which is assumed to be today.
     public readonly record struct ScrapedKickoff(DateTime Utc, bool HasDate);
 

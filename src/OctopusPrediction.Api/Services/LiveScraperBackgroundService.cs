@@ -60,6 +60,8 @@ internal class LiveScraperBackgroundService(
     // When other sources were last asked for a match's missing score (see FillMissingScoresAsync).
     private readonly Dictionary<string, DateTime> _scoreLookupAt = new();
     private static readonly TimeSpan ScoreLookupRetry = TimeSpan.FromMinutes(5);
+    // A match in play: its score changes, and players are watching it.
+    private static readonly TimeSpan LiveScoreLookupRetry = TimeSpan.FromMinutes(2);
     // Chrome's memory creeps up over hours of reloading the same page; start a fresh one now and then.
     private const int RecycleBrowserAfterCycles = 60;
 
@@ -464,19 +466,22 @@ internal class LiveScraperBackgroundService(
         record("NoMatches", null, 0, 0, $"No matches from {string.Join(", ", usable.Select(s => s.Name))}.");
     }
 
-    // A source said some matches are over but gave no score for them (FixtureSync won't take that
-    // as a result). Asks other sources (SourcePlan.ScoreLookupOrder), in order, for just those
-    // matches, and puts each score found on the first source's row. Only sources still usable are
-    // asked (canUse), only while a score is still missing, and for one match no more than once per
-    // ScoreLookupRetry, so a source that keeps an old scoreless row can't add pages to every poll.
+    // A source listed matches that have kicked off (finished, or in play) with no score for them.
+    // FixtureSync won't take a finished one as a result, and keeps the last score of one in play,
+    // so without this a score left out by the poll's source never arrives. Asks other sources
+    // (SourcePlan.ScoreLookupOrder), in order, for just those matches, and puts each score found on
+    // the first source's row. Only sources still usable are asked (canUse), only while a score is
+    // still missing, and for one match no more than once per ScoreLookupRetry (LiveScoreLookupRetry
+    // in play), so a source that keeps an old scoreless row can't add pages to every poll.
     private async Task<ScrapedMatchDto[]> FillMissingScoresAsync(IBrowser browser, ScrapedMatchDto[] matches,
         IEnumerable<IMatchSource> others, PollTarget target, Func<IMatchSource, bool> canUse, CancellationToken ct)
     {
         string Id(ScrapedMatchDto m) => MatchReading.FixtureId(target.Name, m.Home, m.Away);
         var now = DateTime.UtcNow;
-        var missing = matches.Where(MatchReading.FinishedWithoutScore)
+        var missing = matches.Where(MatchReading.StartedWithoutScore)
             .GroupBy(Id)
-            .Where(g => !_scoreLookupAt.TryGetValue(g.Key, out var at) || now - at >= ScoreLookupRetry)
+            .Where(g => !_scoreLookupAt.TryGetValue(g.Key, out var at) || now - at >=
+                (MatchReading.MapStatus(g.First()) == FixtureStatus.Ended ? ScoreLookupRetry : LiveScoreLookupRetry))
             .ToDictionary(g => g.Key, g => g.ToList());
         if (missing.Count == 0) return matches;
         foreach (var id in missing.Keys) _scoreLookupAt[id] = now;
@@ -499,17 +504,24 @@ internal class LiveScraperBackgroundService(
             }
             foreach (var m in found)
             {
-                if (!missing.TryGetValue(Id(m), out var rows)
-                    || MatchReading.MapStatus(m) != FixtureStatus.Ended || !MatchReading.HasScore(m)) continue;
+                // A finished row takes only a final score; a row in play takes any score but a
+                // pre-match 0–0 (some pages show one before kick-off).
+                if (!missing.TryGetValue(Id(m), out var rows) || !MatchReading.HasScore(m)) continue;
+                var donor = MatchReading.MapStatus(m);
+                var wanted = MatchReading.MapStatus(rows[0]) == FixtureStatus.Ended
+                    ? donor == FixtureStatus.Ended
+                    : donor is FixtureStatus.Live or FixtureStatus.HalfTime or FixtureStatus.Ended;
+                if (!wanted) continue;
                 foreach (var row in rows) (row.ScoreHome, row.ScoreAway) = (m.ScoreHome, m.ScoreAway);
                 missing.Remove(Id(m));
                 logger.LogInformation("[LiveScraper] Score for {Home} vs {Away} ({ScoreHome}-{ScoreAway}) taken from {Source}: " +
-                    "the first source had it finished without a score", m.Home, m.Away, m.ScoreHome, m.ScoreAway, source.Name);
+                    "the first source had it {Status} without a score", m.Home, m.Away, m.ScoreHome, m.ScoreAway, source.Name,
+                    MatchReading.MapStatus(rows[0]) == FixtureStatus.Ended ? "finished" : "in play");
             }
         }
 
         if (missing.Count > 0)
-            logger.LogWarning("[LiveScraper] No source had a score for {Matches}, reported finished: they stay open until one does",
+            logger.LogWarning("[LiveScraper] No source had a score for {Matches}: a finished one stays open, one in play keeps its last score",
                 string.Join(", ", missing.Values.Select(rows => $"{rows[0].Home} vs {rows[0].Away}")));
         return matches;
     }
