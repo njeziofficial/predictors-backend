@@ -123,6 +123,37 @@ public class ScorelessResultTests : IDisposable
         Assert.Empty(await MatchWindows.CatchUpAsync(_db, DateTime.UtcNow));
     }
 
+    private static ScrapedMatchDto InPlay(string? home, string? away, string stage) => new()
+    {
+        Home = "Valencia", Away = "Osasuna", ScoreHome = home, ScoreAway = away, Round = "Round 14",
+        IsScheduled = false, IsLive = true, Stage = stage,
+    };
+
+    // One source gave 2–1, then another listed the match in play with no score: players saw "vs".
+    [Theory]
+    [InlineData(null, null)]
+    [InlineData("", "")]
+    [InlineData("2", null)]
+    public async Task In_play_without_a_score_keeps_the_score_already_known(string? home, string? away)
+    {
+        await Sync(InPlay("2", "1", "44'"));
+        await Sync(InPlay(home, away, "45'"));
+
+        var f = Fixture();
+        Assert.Equal(FixtureStatus.Live, f.Status);
+        Assert.Equal((2, 1), (f.LiveScoreHome, f.LiveScoreAway));
+        Assert.Equal(45, f.LiveMinute);
+    }
+
+    [Fact]
+    public async Task In_play_score_still_changes_when_a_source_gives_one()
+    {
+        await Sync(InPlay("2", "1", "44'"));
+        await Sync(InPlay("2", "2", "60'"));
+
+        Assert.Equal((2, 2), (Fixture().LiveScoreHome, Fixture().LiveScoreAway));
+    }
+
     [Fact]
     public async Task Admin_cannot_mark_a_match_ended_without_its_score()
     {

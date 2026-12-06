@@ -212,8 +212,11 @@ public sealed class FixtureSync(AppDbContext db, IScoringService scoring, ILogge
         }
         else if (newStatus is FixtureStatus.Live or FixtureStatus.HalfTime)
         {
-            fixture.LiveScoreHome = scoreHome;
-            fixture.LiveScoreAway = scoreAway;
+            // "In play" with no score (a source's row missing it, a page half loaded) says nothing
+            // about the score: taken as one, it wiped the score another source had just given and
+            // players saw "vs". A real in-play reading always has a score (0–0 at kick-off).
+            var hasScore = scoreHome.HasValue && scoreAway.HasValue;
+            if (hasScore) (fixture.LiveScoreHome, fixture.LiveScoreAway) = (scoreHome, scoreAway);
             fixture.LiveMinute = ParseMinute(m.Stage);
             // Back in play after a wrong "finished" reading: that result no longer stands.
             fixture.FinalScoreHome = null;
@@ -268,7 +271,7 @@ public sealed class FixtureSync(AppDbContext db, IScoringService scoring, ILogge
     {
         if (!CompetitionRounds.CanGoToExtraTime(f.WeekId)) return;
         if (IsExtraTime(m.Stage)) f.WentToExtraTime = true;
-        else if (!f.WentToExtraTime) (f.RegularTimeScoreHome, f.RegularTimeScoreAway) = (home, away);
+        else if (!f.WentToExtraTime && home.HasValue && away.HasValue) (f.RegularTimeScoreHome, f.RegularTimeScoreAway) = (home, away);
     }
 
     // Predictions are marked on the score after 90 minutes. Returns true when the final score
