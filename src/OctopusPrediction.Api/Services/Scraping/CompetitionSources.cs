@@ -60,6 +60,7 @@ public sealed class CompetitionSources(
         "BBC Sport" => "BbcSport",
         "ESPN" => "Espn",
         "Mundo Deportivo" => "MundoDeportivo",
+        "Sporting Life" => "SportingLife",
         var name => name,
     };
 }

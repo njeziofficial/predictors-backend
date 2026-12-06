@@ -143,6 +143,8 @@ builder.Services.AddSingleton<IMatchSource, MarcaSource>();
 builder.Services.AddSingleton<IMatchSource, OneFootballSource>();
 builder.Services.AddSingleton<IMatchSource, MundoDeportivoSource>();
 builder.Services.AddSingleton<IMatchSource, GuardianSource>();
+builder.Services.AddSingleton<IMatchSource, GoalSource>();
+builder.Services.AddSingleton<IMatchSource, SportingLifeSource>();
 // Rests a source that has started refusing the scraper; shown on the admin status card.
 builder.Services.AddSingleton<SourceGuard>();
 // Each competition's own copy of the sources (La Liga's are the ones registered above), and the
