@@ -136,7 +136,6 @@ builder.Services.AddSingleton<IMatchSource, LivescoreSource>();
 builder.Services.AddSingleton<IMatchSource, BbcSportSource>();
 builder.Services.AddSingleton<IMatchSource, WorldFootballSource>();
 builder.Services.AddSingleton<IMatchSource, EspnSource>();
-builder.Services.AddSingleton<IMatchSource, FotMobSource>();
 builder.Services.AddSingleton<IMatchSource, Scores365Source>();
 builder.Services.AddSingleton<IMatchSource, LaLigaSource>();
 builder.Services.AddSingleton<IMatchSource, AsSource>();

@@ -71,6 +71,19 @@ public static class SourcePlan
         return [Find(settings.SourceName) ?? registered[0]];
     }
 
+    /// <summary>
+    /// Where to look for a score the poll's source left out (a match it calls finished, with no
+    /// score): the rest of this poll's plan first, then every other source registered for the
+    /// competition. Not the plan alone: in Single mode (the default) that's just the source that
+    /// left the score out, so the match would stay open until that one page changed.
+    /// </summary>
+    public static IReadOnlyList<IMatchSource> ScoreLookupOrder(
+        IReadOnlyList<IMatchSource> plan, IReadOnlyList<IMatchSource> registered, IMatchSource asked)
+    {
+        var rest = plan.SkipWhile(s => s != asked).Skip(1);
+        return [.. rest.Concat(registered.Where(s => !plan.Contains(s))).Where(s => s != asked).Distinct()];
+    }
+
     // For logs: "Flashscore", "Flashscore → FotMob" or "rotating Flashscore, FotMob".
     public static string Describe(ScraperSettings settings)
     {

@@ -29,14 +29,15 @@ public static class Competitions
             ? Default
             : new string(name.ToLowerInvariant().Select(c => char.IsLetterOrDigit(c) ? c : '-').ToArray()).Trim('-');
 
-    // Another competition's sources until the system admin picks: FotMob first, a different
-    // lead site from La Liga's usual Flashscore, so neither site sees two competitions' polls;
-    // Flashscore if FotMob comes back empty or refuses.
+    // Another competition's sources until the system admin picks: ESPN first, a different lead
+    // site from La Liga's usual Flashscore, so neither site sees two competitions' polls;
+    // Flashscore if ESPN comes back empty or refuses. (FotMob led until it was removed on
+    // 06/12/2026: its data API refuses requests without the token its own pages compute.)
     public static ScraperSettings DefaultSourcePlan => new()
     {
         SourceMode = Scraping.SourceModes.Fallback,
-        SourceName = "FotMob",
-        SourceOrder = "FotMob,Flashscore",
+        SourceName = "ESPN",
+        SourceOrder = "ESPN,Flashscore",
     };
 
     // A competition's source choice in the shape SourcePlan reads. Not for La Liga, which keeps

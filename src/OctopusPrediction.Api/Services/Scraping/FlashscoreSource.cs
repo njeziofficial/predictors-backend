@@ -115,7 +115,18 @@ internal sealed class FlashscoreSource(ILogger<FlashscoreSource> logger, IOption
             Timeout = 30_000
         });
 
-        await Task.Delay(3_000, ct);
+        // The rows are drawn by script after "load". A fixed 3 seconds was too short on the server's
+        // slower CPU (06/12/2026: "No matches on the page" while the site listed them), so wait for
+        // the first row, up to 15 seconds, then a moment more for the rest of the list.
+        try
+        {
+            await page.WaitForSelectorAsync("[id^='g_1_']", new WaitForSelectorOptions { Timeout = 15_000 });
+        }
+        catch (WaitTaskTimeoutException)
+        {
+            logger.LogWarning("[Flashscore] No match rows 15 seconds after the page loaded");
+        }
+        await Task.Delay(1_500, ct);
 
         var json = await page.EvaluateFunctionAsync<string>(ExtractScript);
         if (string.IsNullOrWhiteSpace(json))

@@ -57,6 +57,9 @@ internal class LiveScraperBackgroundService(
     // How long to wait for MatchUpdateProcessor to apply a poll before reading the schedule.
     private static readonly TimeSpan ApplyWait = TimeSpan.FromSeconds(15);
     private bool _allSourcesCoolingLogged;
+    // When other sources were last asked for a match's missing score (see FillMissingScoresAsync).
+    private readonly Dictionary<string, DateTime> _scoreLookupAt = new();
+    private static readonly TimeSpan ScoreLookupRetry = TimeSpan.FromMinutes(5);
     // Chrome's memory creeps up over hours of reloading the same page; start a fresh one now and then.
     private const int RecycleBrowserAfterCycles = 60;
 
@@ -194,7 +197,7 @@ internal class LiveScraperBackgroundService(
             finally
             {
                 if (browser is not null)
-                    try { await browser.CloseAsync(); } catch { /* ignore on shutdown */ }
+                    try { await browser.CloseAsync().WaitAsync(BrowserCloseTimeout); } catch { /* ignore on shutdown */ }
             }
 
             if (!ct.IsCancellationRequested)
@@ -373,7 +376,7 @@ internal class LiveScraperBackgroundService(
         {
             logger.LogWarning(pex, "[LiveScraper] Browser error polling {Competition} — starting a new one next time", target.Name);
             if (browser is not null)
-                try { await browser.CloseAsync(); } catch { /* it's being thrown away */ }
+                try { await browser.CloseAsync().WaitAsync(BrowserCloseTimeout); } catch { /* it's being thrown away */ }
             browser = null;
         }
         catch (Exception ex)
@@ -449,8 +452,8 @@ internal class LiveScraperBackgroundService(
         {
             var matches = await ScrapeSourceAsync(browser, source, target, ct);
             if (matches.Length == 0) continue;
-            matches = await FillMissingScoresAsync(browser, matches, usable.SkipWhile(s => s != source).Skip(1), target,
-                s => budget.HasRoom(s.Name, DateTime.UtcNow, max), ct);
+            matches = await FillMissingScoresAsync(browser, matches, SourcePlan.ScoreLookupOrder(usable, target.Sources, source),
+                target, s => !guard.IsCooling(s.Name, DateTime.UtcNow) && budget.HasRoom(s.Name, DateTime.UtcNow, max), ct);
 
             var queued = await queue.EnqueueAsync(matches, source.Name, target.Name, ct);
             if (queued > 0)
@@ -462,16 +465,23 @@ internal class LiveScraperBackgroundService(
     }
 
     // A source said some matches are over but gave no score for them (FixtureSync won't take that
-    // as a result). Asks the poll's remaining sources, in order, for just those matches, and puts
-    // each score found on the first source's row. Only sources still usable are asked (canUse),
-    // and only while a score is still missing, so a normal poll loads no extra page.
+    // as a result). Asks other sources (SourcePlan.ScoreLookupOrder), in order, for just those
+    // matches, and puts each score found on the first source's row. Only sources still usable are
+    // asked (canUse), only while a score is still missing, and for one match no more than once per
+    // ScoreLookupRetry, so a source that keeps an old scoreless row can't add pages to every poll.
     private async Task<ScrapedMatchDto[]> FillMissingScoresAsync(IBrowser browser, ScrapedMatchDto[] matches,
         IEnumerable<IMatchSource> others, PollTarget target, Func<IMatchSource, bool> canUse, CancellationToken ct)
     {
         string Id(ScrapedMatchDto m) => MatchReading.FixtureId(target.Name, m.Home, m.Away);
+        var now = DateTime.UtcNow;
         var missing = matches.Where(MatchReading.FinishedWithoutScore)
-            .GroupBy(Id).ToDictionary(g => g.Key, g => g.ToList());
+            .GroupBy(Id)
+            .Where(g => !_scoreLookupAt.TryGetValue(g.Key, out var at) || now - at >= ScoreLookupRetry)
+            .ToDictionary(g => g.Key, g => g.ToList());
         if (missing.Count == 0) return matches;
+        foreach (var id in missing.Keys) _scoreLookupAt[id] = now;
+        foreach (var old in _scoreLookupAt.Where(kv => now - kv.Value > TimeSpan.FromDays(1)).Select(kv => kv.Key).ToList())
+            _scoreLookupAt.Remove(old);
 
         foreach (var source in others)
         {
@@ -568,8 +578,8 @@ internal class LiveScraperBackgroundService(
             if (matches.Length == 0) continue;
 
             logger.LogDebug("[LiveScraper] Scraped {Count} matches from {Source}", matches.Length, source.Name);
-            matches = await FillMissingScoresAsync(browser, matches, usable.SkipWhile(s => s != source).Skip(1), target,
-                s => !guard.IsCooling(s.Name, DateTime.UtcNow), ct);
+            matches = await FillMissingScoresAsync(browser, matches, SourcePlan.ScoreLookupOrder(usable, target.Sources, source),
+                target, s => !guard.IsCooling(s.Name, DateTime.UtcNow), ct);
             var queued = await queue.EnqueueAsync(matches, source.Name, target.Name, ct);
             if (queued > 0)
                 await queue.WaitUntilAppliedAsync(ApplyWait, ct);
@@ -596,7 +606,37 @@ internal class LiveScraperBackgroundService(
     // the site for every competition (it's our address being refused, whichever page asked); an
     // empty page or a success only counts for La Liga, so another competition's quiet page (no
     // matches this week) can't rest a site La Liga relies on.
+    //
+    // A source gets SourceTimeout in all. Each page load has its own timeout, but not every browser
+    // call does (reading a response body, a page that stops answering): on 06/12/2026 one poll
+    // hung after two sources for over an hour, so nothing was scraped and a finished match stayed
+    // live. A source that runs out of time is recorded as failed and Chrome is restarted (the
+    // PuppeteerException is the main loop's cue), since a call that never returns means the
+    // browser itself is stuck.
+    private static readonly TimeSpan SourceTimeout = TimeSpan.FromMinutes(3);
+    // Closing a stuck Chrome can hang as well; past this it is left behind and a new one launched.
+    private static readonly TimeSpan BrowserCloseTimeout = TimeSpan.FromSeconds(30);
+
     private async Task<ScrapedMatchDto[]> ScrapeSourceAsync(IBrowser browser, IMatchSource source, PollTarget target, CancellationToken ct)
+    {
+        var started = DateTime.UtcNow;
+        try
+        {
+            return await ScrapeSourceUntimedAsync(browser, source, target, ct).WaitAsync(SourceTimeout, ct);
+        }
+        catch (TimeoutException)
+        {
+            var now = DateTime.UtcNow;
+            logger.LogError("[LiveScraper] {Source} didn't finish within {Minutes} minutes — restarting Chrome",
+                source.Name, SourceTimeout.TotalMinutes);
+            if (target.IsLaLiga) guard.RecordFailure(source.Name, "Timed out", now);
+            monitor.RecordSourceAttempt(target.IsLaLiga ? source.Name : $"{source.Name} ({target.Name})", started, 0,
+                (int)(now - started).TotalMilliseconds, $"Failed: didn't finish within {SourceTimeout.TotalMinutes:0} minutes");
+            throw new PuppeteerException($"{source.Name} didn't finish within {SourceTimeout.TotalMinutes:0} minutes");
+        }
+    }
+
+    private async Task<ScrapedMatchDto[]> ScrapeSourceUntimedAsync(IBrowser browser, IMatchSource source, PollTarget target, CancellationToken ct)
     {
         var attemptStarted = DateTime.UtcNow;
         await using var page = await browser.NewPageAsync();
@@ -617,7 +657,10 @@ internal class LiveScraperBackgroundService(
             var response = e.Response;
             if (!response.Request.IsNavigationRequest || response.Frame != page.MainFrame) return;
             budget.RecordPageLoad(source.Name, DateTime.UtcNow);
-            if ((int)response.Status is 403 or 429 or 503)
+            // 401 too: a data API wanting a token its own pages compute (FotMob's, seen 06/12/2026)
+            // is refusing us as surely as a 403, so it's rested instead of costing a page load every
+            // poll, and shown as refused rather than as an empty page.
+            if ((int)response.Status is 401 or 403 or 429 or 503)
             {
                 refusal = $"HTTP {(int)response.Status}";
                 retryAfter = ParseRetryAfter(response.Headers);
